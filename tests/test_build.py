@@ -112,6 +112,26 @@ due: "2026-03-31"
 {notes}"""
 
 
+def dashboard_fixture(html):
+    """Check the emitted script against the template and separate its three JSON inputs."""
+    def inline_script(page):
+        return page.split("<script>", 1)[1].split("</script>", 1)[0]
+
+    # Only the checked-in template goes into the Node module, never rendered HTML.
+    script = inline_script(build.HTML_TEMPLATE)
+    script = script.replace("__GITHUB_TOKEN__", "").replace("__GITHUB_REPO__", "owner/repo")
+    remaining = script
+    emitted = inline_script(html)
+    inputs = {}
+    for slot in ("__DATA_JSON__", "__OWNER_CLS_JSON__", "__TEAM_MEMBERS_JSON__"):
+        prefix, remaining = remaining.split(slot, 1)
+        assert emitted.startswith(prefix)
+        inputs[slot], end = json.JSONDecoder().raw_decode(emitted, len(prefix))
+        emitted = emitted[end:]
+    assert emitted == remaining
+    return script, inputs
+
+
 def test_dashboard_rock_invariants(tmp_path, monkeypatch, fixture_quarter):
     """Exercise the emitted dashboard offline, with only disposable input and output."""
     data = tmp_path / "data"
@@ -145,9 +165,23 @@ attachments:
     html = page.read_text(encoding="utf-8")
     assert "Dummy note" not in html
     assert "dummy-attachment.pdf" not in html
+
+    script, inputs = dashboard_fixture(html)
+    # Expose the same entry points that the page's inline handlers can call.
+    exports = """
+export {
+    renderRocks, renderL10, buildRockMarkdown, readEditableRock, rocksToScore,
+    startCloseQuarter, scoreRock, executeCloseQuarter, skipPlanQuarters,
+    switchQuarter, draftReviewDecide, executeDraftReview
+};
+"""
+    (tmp_path / "dashboard.mjs").write_text(script + exports, encoding="utf-8")
+    runner = tmp_path / "rock_dashboard.mjs"
+    shutil.copyfile(Path(__file__).with_name("rock_dashboard.js"), runner)
     subprocess.run(
-        ["node", Path(__file__).with_name("rock_dashboard.js"), page],
-        input=sources[-1], text=True, check=True, timeout=10,
+        ["node", "--no-experimental-fetch", "--disallow-code-generation-from-strings", runner],
+        input=json.dumps({"original": sources[-1], **inputs}),
+        text=True, check=True, timeout=10,
     )
 
 
@@ -157,6 +191,17 @@ def rock_file(tmp_path, monkeypatch):
     folder = tmp_path / "rocks" / "2026-Q1"
     folder.mkdir(parents=True)
     return folder / "rock-001-example.md"
+
+
+def test_padded_rock_headings_keep_notes_separate(rock_file):
+    source = dummy_rock("complete", notes="\n## Notes\n\n- [x] Not a milestone\n")
+    for heading in ("Measurable Outcome", "Milestones", "Notes"):
+        source = source.replace(f"## {heading}", f"##\t  {heading}  \t")
+    rock_file.write_text(source, encoding="utf-8")
+    rock, = build.load_rocks("2026-Q1")
+    assert rock["outcome"] == "Example outcome"
+    assert rock["milestones"] == [{"text": "Informal step", "done": False}]
+    assert rock["read_only"]
 
 
 @pytest.mark.parametrize("status", ["complete", "dropped", "on_track", "off_track", "draft"])

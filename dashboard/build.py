@@ -98,8 +98,10 @@ def load_rocks(quarter="2026-Q1"):
         text = source.replace("\r\n", "\n")
         fm, body = parse_frontmatter(text)
         # Keep unrelated sections (especially Notes) out of the dashboard data.
-        sections = re.split(r"^##[ \t]+(.+?)[ \t]*$", body, flags=re.MULTILINE)
-        content = dict(zip(sections[1::2], sections[2::2]))
+        sections = re.split(r"^##[ \t](.+)$", body, flags=re.MULTILINE)
+        content = {
+            heading.strip(" \t"): section for heading, section in zip(sections[1::2], sections[2::2])
+        }
         outcome = content.get("Measurable Outcome", "").strip().removeprefix(">").strip()
         checklist = content.get("Milestones", "") if content else body
 
@@ -287,7 +289,8 @@ def load_vision():
 
     # Core Focus
     cf_text = sections.get("Core Focus", "")
-    blockquotes = re.findall(r"^>\s*(.+)", cf_text, re.MULTILINE)
+    blockquote = re.compile(r"^>\s*(.+)", re.MULTILINE)
+    blockquotes = blockquote.findall(cf_text)
     result["core_focus"] = {
         "purpose": blockquotes[0] if blockquotes else "",
         "niche":   blockquotes[1] if len(blockquotes) > 1 else "",
@@ -295,7 +298,7 @@ def load_vision():
 
     # 10-Year Target
     tyt_text = sections.get("10-Year Target", "")
-    tyt_m = re.search(r"^>\s*(.+)", tyt_text, re.MULTILINE)
+    tyt_m = blockquote.search(tyt_text)
     result["ten_year_target"] = tyt_m.group(1).strip() if tyt_m else ""
 
     # 3-Year Picture
@@ -331,7 +334,7 @@ def load_vision():
 
     # Marketing Strategy
     ms_text = sections.get("Marketing Strategy", "")
-    all_bq = re.findall(r"^>\s*(.+)", ms_text, re.MULTILINE)
+    all_bq = blockquote.findall(ms_text)
     target_market = all_bq[0] if all_bq else ""
     guarantee     = all_bq[-1] if len(all_bq) > 1 else ""
 

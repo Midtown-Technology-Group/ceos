@@ -1,19 +1,23 @@
-// Run the actual inline dashboard against a tiny DOM, with no browser or network.
-const assert = require('node:assert/strict');
-const fs = require('node:fs');
-const vm = require('node:vm');
+// Run the checked-in dashboard module with JSON fixtures and a tiny offline DOM.
+import assert from 'node:assert/strict';
+import {readFileSync} from 'node:fs';
 
-const html = fs.readFileSync(process.argv[2], 'utf8');
-const original = fs.readFileSync(0, 'utf8');
+const inputs = JSON.parse(readFileSync(0, 'utf8'));
+const original = inputs.original;
 const elements = new Map();
 function getElementById(id) {
   if (!elements.has(id)) elements.set(id, {classList: {add() {}, remove() {}, toggle() {}}});
   return elements.get(id);
 }
 
-const app = {window: {}, document: {getElementById}, TextEncoder, btoa};
-vm.runInNewContext(html.split('<script>')[1].split('</script>')[0], app);
-const data = app.window.DASHBOARD_DATA;
+// Bind the template's JSON slots before its initialization renders the dashboard.
+globalThis.window = {};
+globalThis.document = {getElementById};
+globalThis.__DATA_JSON__ = inputs.__DATA_JSON__;
+globalThis.__OWNER_CLS_JSON__ = inputs.__OWNER_CLS_JSON__;
+globalThis.__TEAM_MEMBERS_JSON__ = inputs.__TEAM_MEMBERS_JSON__;
+const app = await import('./dashboard.mjs');
+const data = window.DASHBOARD_DATA;
 const [complete, behind, quoted, dropped, unknown, open] = data.rocks;
 function render(...rocks) {
   data.rocks_by_quarter[data.current_quarter] = rocks;
@@ -53,13 +57,17 @@ assert.match(agenda, /Complete/);
 assert.match(agenda, /Dropped/);
 assert.doesNotMatch(agenda, /rock_[01]_status/);
 
+function rockResponse(sha, markdown) {
+  const content = Buffer.from(markdown).toString('base64').replace(/.{60}/g, '$&\n');
+  return {ok: true, json: async () => ({sha, content})};
+}
+
 async function checkEdits() {
   // Only supply synthetic read responses. No write endpoint is available.
   let source = original;
-  app.fetch = async (url, options) => {
+  globalThis.fetch = async (url, options) => {
     assert.equal(options.method, undefined);
-    const content = Buffer.from(source).toString('base64').replace(/.{60}/g, '$&\n');
-    return {ok: true, json: async () => ({sha: 'dummy-revision', content})};
+    return rockResponse('dummy-revision', source);
   };
   assert.equal(app.buildRockMarkdown(open), original);
   assert.equal(await app.readEditableRock(open), 'dummy-revision');
@@ -75,8 +83,7 @@ async function checkEdits() {
 }
 
 async function checkCloseRecovery() {
-  // The VM has no network. Simulate a failed second score, then a failed
-  // second copy, and check retries against the in-memory operation log.
+  // Fail the second score and second copy, then check which writes are retried.
   const a = {...open, file: 'a.md'};
   const b = {...open, file: 'b.md'};
   render(complete, a, dropped, b);
@@ -85,9 +92,12 @@ async function checkCloseRecovery() {
   app.scoreRock(1, 'dropped');
   const calls = [];
   const errors = [];
-  app.alert = message => errors.push(message);
-  app.readEditableRock = async rock => rock.file;
-  app.fetch = async (url, options) => {
+  globalThis.alert = message => errors.push(message);
+  globalThis.fetch = async (url, options) => {
+    if (!options.method) {
+      const rock = [a, b].find(r => url.endsWith('/' + r.file));
+      return rockResponse(rock.file, app.buildRockMarkdown(rock));
+    }
     const {sha} = JSON.parse(options.body);
     calls.push(sha || 'copy');
     const failed = calls.length === 2 || calls.length === 5;
@@ -109,13 +119,21 @@ async function checkCloseRecovery() {
 async function checkDraftFailure() {
   const draft = {...open, status: 'draft', file: 'draft.md', quarter: '2026-Q2'};
   data.rocks_by_quarter['2026-Q2'] = [draft];
-  vm.runInContext("DRAFT_REVIEW_QUARTER = '2026-Q2'; DRAFT_REVIEW_MODE = true;", app);
+  app.skipPlanQuarters();
+  app.switchQuarter('2026-Q1');
+  render({...open, file: 'last.md'});
+  app.startCloseQuarter();
+  app.scoreRock(0, 'complete');
+  globalThis.fetch = async (url, options) => options.method ? {ok: true} : rockResponse('last', original);
+  await app.executeCloseQuarter();
+  assert.match(getElementById('panel-rocks').innerHTML, /Review Drafts: 2026-Q2/);
   app.draftReviewDecide(0, '2026-Q3');
   const operations = [];
   const errors = [];
-  app.alert = message => errors.push(message);
-  app.fetch = async (url, options) => {
+  globalThis.alert = message => errors.push(message);
+  globalThis.fetch = async (url, options) => {
     if (url.endsWith('.gitkeep')) return {ok: true};
+    if (!options.method) return rockResponse('draft', app.buildRockMarkdown(draft));
     operations.push(options.method);
     return {ok: false, json: async () => ({message: 'destination unavailable'})};
   };
@@ -125,7 +143,6 @@ async function checkDraftFailure() {
   assert.equal(data.rocks_by_quarter['2026-Q2'][0], draft);
 }
 
-checkEdits().then(checkCloseRecovery).then(checkDraftFailure).catch(error => {
-  console.error(error);
-  process.exitCode = 1;
-});
+await checkEdits();
+await checkCloseRecovery();
+await checkDraftFailure();
