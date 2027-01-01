@@ -75,13 +75,27 @@ def rock_milestones(fm, checklist):
     ]
 
 
+def dashboard_rock_markdown(rock):
+    """Mirror buildRockMarkdown for the initial UI. The browser rechecks live bytes."""
+    title = json.dumps(rock["title"], ensure_ascii=False)
+    owner = json.dumps(rock["owner"], ensure_ascii=False)
+    outcome = rock["outcome"] or "[Define the measurable outcome for this Rock]"
+    return (
+        f'---\nid: {rock["id"]}\ntitle: {title}\nowner: {owner}\nquarter: "{rock["quarter"]}"\n'
+        f'status: {rock["status"]}\ncreated: "{rock["created"]}"\ndue: "{rock["due"]}"\n---\n\n'
+        f'# {rock["title"]}\n\n## Measurable Outcome\n\n> {outcome}\n\n## Milestones\n\n'
+        + "".join(f'- [{"x" if m["done"] else " "}] {m["text"]}\n' for m in rock["milestones"])
+    )
+
+
 def load_rocks(quarter="2026-Q1"):
     """Load all rocks from data/rocks/<quarter>/*.md."""
     rocks = []
     pattern = os.path.join(DATA_DIR, "rocks", quarter, "*.md")
     for path in sorted(glob.glob(pattern)):
-        with open(path, encoding="utf-8") as f:
-            text = f.read()
+        with open(path, encoding="utf-8", newline="") as f:
+            source = f.read()
+        text = source.replace("\r\n", "\n")
         fm, body = parse_frontmatter(text)
         # Keep unrelated sections (especially Notes) out of the dashboard data.
         sections = re.split(r"^##[ \t]+(.+?)[ \t]*$", body, flags=re.MULTILINE)
@@ -91,8 +105,7 @@ def load_rocks(quarter="2026-Q1"):
 
         fields = {"id", "title", "owner", "quarter", "status", "created", "due"}
         scalars = {k: v for k, v in fm.items() if k in fields and isinstance(v, str)}
-        extra_sections = content.keys() - {"Measurable Outcome", "Milestones"}
-        rocks.append({
+        rock = {
             "id":         scalars.get("id", os.path.basename(path)),
             "title":      scalars.get("title", os.path.basename(path)),
             "owner":      scalars.get("owner", ""),
@@ -102,9 +115,10 @@ def load_rocks(quarter="2026-Q1"):
             "due":        scalars.get("due", ""),
             "outcome":    outcome,
             "milestones": rock_milestones(fm, checklist),
-            "read_only":  not (fm.keys() == scalars.keys() == fields) or bool(extra_sections),
             "file":       os.path.relpath(path, ROOT).replace(os.sep, "/"),
-        })
+        }
+        rock["read_only"] = source != dashboard_rock_markdown(rock)
+        rocks.append(rock)
     return rocks
 
 
@@ -607,6 +621,7 @@ let CLOSE_QUARTER_MODE = false;  // false = normal | true = step-by-step scoring
 let CLOSE_QUARTER_STEP = 0;     // index into rocks being scored
 let CLOSE_QUARTER_SCORES = {};  // {rockIdx: 'complete'|'dropped'}
 let CLOSE_QUARTER_CARRY = {};   // {rockIdx: true|false} - carry forward dropped rocks
+let PENDING_CLOSE = null;       // In-tab recovery, bound to source Rocks rather than changing indices
 
 let TEAM_MEMBERS = __TEAM_MEMBERS_JSON__;
 
@@ -1120,7 +1135,7 @@ function nextQuarter(q) {
 }
 
 function startCloseQuarter() {
-  if (!rocksToScore().length) return;
+  if (PENDING_CLOSE || !rocksToScore().length) return;
   CLOSE_QUARTER_MODE = true;
   CLOSE_QUARTER_STEP = 0;
   CLOSE_QUARTER_SCORES = {};
@@ -1160,30 +1175,37 @@ function closeQuarterPrev() {
 }
 
 async function executeCloseQuarter() {
-  const rocks = rocksToScore();
-  if (!rocks.length) return;
+  const jobs = PENDING_CLOSE || rocksToScore().map((rock, i) => ({
+    rock, status: CLOSE_QUARTER_SCORES[i],
+    carry: CLOSE_QUARTER_SCORES[i] === 'dropped' && CLOSE_QUARTER_CARRY[i],
+    copied: false
+  }));
+  if (!jobs.length) return;
   const token = window.GITHUB_TOKEN;
   const repo  = window.GITHUB_REPO;
   const nq    = nextQuarter(ACTIVE_QUARTER);
 
   // Validate all rocks are scored
-  const scores = {...CLOSE_QUARTER_SCORES};
-  const toCarry = rocks.filter((_, i) => scores[i] === 'dropped' && CLOSE_QUARTER_CARRY[i]);
-  const unscored = rocks.filter((_, i) => !['complete', 'dropped'].includes(scores[i]));
+  const toCarry = jobs.filter(job => job.carry);
+  const unscored = jobs.filter(job => !['complete', 'dropped'].includes(job.status));
   if (unscored.length > 0) {
     alert(`Please score all rocks before closing. ${unscored.length} rock(s) remaining.`);
     return;
   }
 
   const btn = document.getElementById('close_q_execute_btn');
+  if (btn.disabled) return;
   btn.disabled = true; btn.textContent = 'Closing quarter\u2026';
+  const panel = document.getElementById('panel-rocks');
+  panel.inert = true;
 
   try {
-    // Check every source before the first write, including Rocks being carried.
-    const revisions = await Promise.all(rocks.map(readEditableRock));
-    for (let i = 0; i < rocks.length; i++) {
-      const rock = rocks[i];
-      const newStatus = scores[i];
+    // Revalidate every outstanding source, including already scored Rocks
+    // whose carry-forward copy is still pending.
+    const pending = jobs.filter(j => j.rock.status !== j.status || (j.carry && !j.copied));
+    const revisions = await Promise.all(pending.map(j => readEditableRock(j.rock)));
+    for (const [i, {rock, status: newStatus}] of pending.entries()) {
+      if (rock.status === newStatus) continue;
       const sha = revisions[i];
       const md = buildRockMarkdown({...rock, status: newStatus});
       const put = await fetch(`https://api.github.com/repos/${repo}/contents/${rock.file}`, {
@@ -1208,7 +1230,9 @@ async function executeCloseQuarter() {
       }
       const nqRocks = window.DASHBOARD_DATA.rocks_by_quarter[nq];
 
-      for (const rock of toCarry) {
+      for (const job of toCarry) {
+        if (job.copied) continue;
+        const rock = job.rock;
         const maxNum = nqRocks.reduce((max, r) => {
           const m = r.id.match(/(\d+)$/);
           return m ? Math.max(max, +m[1]) : max;
@@ -1234,6 +1258,7 @@ async function executeCloseQuarter() {
         });
         if (!put.ok) throw new Error((await put.json()).message);
 
+        job.copied = true;
         nqRocks.push(carried);
       }
     }
@@ -1241,6 +1266,7 @@ async function executeCloseQuarter() {
     // 3. Check if next quarter has draft rocks to review
     const nqDrafts = (window.DASHBOARD_DATA.rocks_by_quarter[nq] || []).filter(r => r.status === 'draft' && canEditRock(r));
 
+    PENDING_CLOSE = null;
     CLOSE_QUARTER_CLOSED_Q = ACTIVE_QUARTER;
     CLOSE_QUARTER_CARRIED = toCarry.length;
 
@@ -1261,10 +1287,21 @@ async function executeCloseQuarter() {
     }
   } catch(e) {
     alert('Failed to close quarter: ' + e.message);
-    // Successful writes have changed the list. Never reuse old score indices.
+    // Scored Rocks no longer appear in rocksToScore. Keep their carry decisions
+    // until each copy succeeds or the operator explicitly stops this close.
+    if (jobs.some(j => j.rock.status === j.status)) PENDING_CLOSE = jobs;
     CLOSE_QUARTER_MODE = false;
     renderRocks();
+  } finally {
+    panel.inert = false;
+    btn.disabled = false;
   }
+}
+
+function stopPartialClose() {
+  if (!confirm('Stop closing this quarter? Saved changes will remain. Finish the remaining items manually.')) return;
+  PENDING_CLOSE = null;
+  renderRocks();
 }
 
 let CLOSE_QUARTER_SHOW_PLAN = false;
@@ -1652,6 +1689,23 @@ function renderRocks() {
   const d = window.DASHBOARD_DATA;
   const rocks = getActiveRocks();
   d.rocks = rocks; // keep backward compat for L10 tab
+
+  if (PENDING_CLOSE) {
+    const remaining = PENDING_CLOSE.map(({rock, status, carry, copied}) => {
+      const actions = [];
+      if (rock.status !== status) actions.push(rockStatusLabel(status));
+      if (carry && !copied) actions.push(`Carry forward to ${nextQuarter(ACTIVE_QUARTER)}`);
+      return actions.length ? `<li>${esc(rock.title)} — ${actions.join(', ')}</li>` : '';
+    });
+    document.getElementById('panel-rocks').innerHTML = `
+      <h2 class="font-semibold">${ACTIVE_QUARTER} partially closed</h2>
+      <p class="text-sm">Resume in this tab. Reloading clears the pending changes below.</p>
+      <ul class="list-disc pl-5 my-3 text-sm">${remaining.join('')}</ul>
+      <button id="close_q_execute_btn" onclick="executeCloseQuarter()"
+        class="bg-orange-600 text-white rounded-lg px-4 py-1.5 text-sm">Resume close</button>
+      <button onclick="stopPartialClose()" class="px-4 py-1.5 text-sm">Stop here</button>`;
+    return;
+  }
 
   const quarters = d.quarters;
   const isCurrentQ = ACTIVE_QUARTER === d.current_quarter;

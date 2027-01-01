@@ -34,7 +34,8 @@ for (const rock of [behind, quoted]) {
   assert.match(off, /Off Track<\/span>/);
   assert.match(off, /Due 2026-03-31/);
   assert.match(off, /0\/1<\/span>/);
-  assert.doesNotMatch(off, /On Track/);
+  assert.match(off, /Read only/);
+  assert.doesNotMatch(off, /On Track|Edit rock|Close Quarter|toggleMilestone/);
 }
 assert.match(render(unknown), /Unknown status/);
 assert.doesNotMatch(render(unknown), /On Track|Close Quarter|Edit rock/);
@@ -73,4 +74,58 @@ async function checkEdits() {
   }
 }
 
-checkEdits().catch(error => { console.error(error); process.exitCode = 1; });
+async function checkCloseRecovery() {
+  // The VM has no network. Simulate a failed second score, then a failed
+  // second copy, and check retries against the in-memory operation log.
+  const a = {...open, file: 'a.md'};
+  const b = {...open, file: 'b.md'};
+  render(complete, a, dropped, b);
+  app.startCloseQuarter();
+  app.scoreRock(0, 'dropped');
+  app.scoreRock(1, 'dropped');
+  const calls = [];
+  const errors = [];
+  app.alert = message => errors.push(message);
+  app.readEditableRock = async rock => rock.file;
+  app.fetch = async (url, options) => {
+    const {sha} = JSON.parse(options.body);
+    calls.push(sha || 'copy');
+    const failed = calls.length === 2 || calls.length === 5;
+    return {ok: !failed, json: async () => ({message: 'offline failure'})};
+  };
+  await app.executeCloseQuarter();
+  assert.deepEqual(calls, ['a.md', 'b.md']);
+  assert.match(getElementById('panel-rocks').innerHTML, /Resume close/);
+  await app.executeCloseQuarter();
+  assert.deepEqual(calls, ['a.md', 'b.md', 'b.md', 'copy', 'copy']);
+  assert.match(getElementById('panel-rocks').innerHTML, /Resume close/);
+  await app.executeCloseQuarter();
+  assert.deepEqual(calls, ['a.md', 'b.md', 'b.md', 'copy', 'copy', 'copy']);
+  assert.equal(errors.length, 2);
+  assert.equal(data.rocks_by_quarter['2026-Q2'].length, 2);
+  assert.match(getElementById('panel-rocks').innerHTML, /2 rock\(s\) carried forward/);
+}
+
+async function checkDraftFailure() {
+  const draft = {...open, status: 'draft', file: 'draft.md', quarter: '2026-Q2'};
+  data.rocks_by_quarter['2026-Q2'] = [draft];
+  vm.runInContext("DRAFT_REVIEW_QUARTER = '2026-Q2'; DRAFT_REVIEW_MODE = true;", app);
+  app.draftReviewDecide(0, '2026-Q3');
+  const operations = [];
+  const errors = [];
+  app.alert = message => errors.push(message);
+  app.fetch = async (url, options) => {
+    if (url.endsWith('.gitkeep')) return {ok: true};
+    operations.push(options.method);
+    return {ok: false, json: async () => ({message: 'destination unavailable'})};
+  };
+  await app.executeDraftReview();
+  assert.deepEqual(operations, ['PUT']);
+  assert.match(errors[0], /destination unavailable/);
+  assert.equal(data.rocks_by_quarter['2026-Q2'][0], draft);
+}
+
+checkEdits().then(checkCloseRecovery).then(checkDraftFailure).catch(error => {
+  console.error(error);
+  process.exitCode = 1;
+});
