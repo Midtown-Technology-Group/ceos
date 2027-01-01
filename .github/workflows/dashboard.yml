@@ -31,7 +31,7 @@ jobs:
           python-version: '3.11'
 
       - name: Install dependencies
-        run: pip install cryptography pytest
+        run: pip install cryptography pytest PyYAML
 
       - name: Run tests
         run: python -m pytest tests/test_build.py -v

@@ -98,6 +98,21 @@ Some files require extra care:
 
 All PRs are reviewed by the maintainer before merging.
 
+### Dashboard changes
+
+Use Python 3.11 and Node.js 20 or newer for the offline dashboard tests. In a virtual environment, run
+
+```bash
+python -m pip install cryptography pytest PyYAML
+python -m pytest tests/test_build.py -v
+```
+
+The tests use fixtures and temporary directories. Node runs the generated dashboard script without network access. No company data or dashboard credentials are needed.
+
+The dashboard uses the Rock's own status and due date. Structured milestones take precedence over the Markdown checklist. Edit Rocks with structured milestones, attachments, notes or custom fields in Markdown. The dashboard refuses a rewrite unless its representation matches the latest file byte for byte. Quarter close skips drafts and previously scored Rocks, and requires all remaining Rocks to be editable.
+
+If a quarter close fails after saving some changes, use **Resume close** in the same tab. It retries outstanding scores and carry-forward copies. Reloading the page or choosing **Stop here** discards pending decisions and leaves saved changes in place.
+
 ## Skill Security Review
 
 CEOS skills are natural language instructions that Claude Code follows with the user's full permissions — file access, command execution, and more. A malicious or poorly written skill could read sensitive files, modify data outside its scope, or trick users into unsafe actions. **Every skill PR gets a security review.**

@@ -14,6 +14,8 @@ import re
 import sys
 from datetime import datetime, timezone
 
+import yaml
+
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DATA_DIR = os.path.join(ROOT, "data")
@@ -24,27 +26,26 @@ DOCS_DIR = os.path.join(ROOT, "docs")
 # Parsers
 # ---------------------------------------------------------------------------
 
-def parse_frontmatter(text):
-    """Split simple YAML frontmatter from markdown body. Returns (dict, body_str).
+class FrontmatterLoader(yaml.BaseLoader):
+    """Keep scalars (including dates) as strings and reject ambiguous mappings."""
 
-    Handles scalar-only frontmatter (string, unquoted values, dates).
-    No external dependencies required.
-    """
-    if not text.startswith("---"):
+    def construct_mapping(self, node, deep=False):
+        mapping = super().construct_mapping(node, deep=deep)
+        if len(mapping) != len(node.value):
+            raise yaml.YAMLError("Duplicate frontmatter key")
+        return mapping
+
+
+def parse_frontmatter(text):
+    """Split on standalone delimiters. Never guess a status from malformed YAML."""
+    parts = re.split(r"^---[ \t]*\r?$", text, maxsplit=2, flags=re.MULTILINE)
+    if len(parts) != 3 or parts[0]:
         return {}, text
     try:
-        end = text.index("---", 3)
-    except ValueError:
-        return {}, text
-
-    fm = {}
-    for line in text[3:end].splitlines():
-        m = re.match(r'^(\w+):\s*"?([^"]*)"?\s*$', line.strip())
-        if m:
-            fm[m.group(1)] = m.group(2).strip()
-
-    body = text[end + 3:].strip()
-    return fm, body
+        fm = yaml.load(parts[1], Loader=FrontmatterLoader)
+    except yaml.YAMLError:
+        fm = {}
+    return fm if isinstance(fm, dict) else {}, parts[2].strip()
 
 
 def parse_milestones(body):
@@ -60,27 +61,66 @@ def parse_milestones(body):
     return milestones
 
 
+def rock_milestones(fm, checklist):
+    """The structured array is authoritative, even when empty."""
+    if "milestones" not in fm:
+        return parse_milestones(checklist)
+    items = fm["milestones"]
+    if not isinstance(items, list):
+        return []
+    return [
+        {"text": item["title"], "done": item.get("status") == "done"}
+        for item in items
+        if isinstance(item, dict) and isinstance(item.get("title"), str)
+    ]
+
+
+def dashboard_rock_markdown(rock):
+    """Mirror buildRockMarkdown for the initial UI. The browser rechecks live bytes."""
+    title = json.dumps(rock["title"], ensure_ascii=False)
+    owner = json.dumps(rock["owner"], ensure_ascii=False)
+    outcome = rock["outcome"] or "[Define the measurable outcome for this Rock]"
+    return (
+        f'---\nid: {rock["id"]}\ntitle: {title}\nowner: {owner}\nquarter: "{rock["quarter"]}"\n'
+        f'status: {rock["status"]}\ncreated: "{rock["created"]}"\ndue: "{rock["due"]}"\n---\n\n'
+        f'# {rock["title"]}\n\n## Measurable Outcome\n\n> {outcome}\n\n## Milestones\n\n'
+        + "".join(f'- [{"x" if m["done"] else " "}] {m["text"]}\n' for m in rock["milestones"])
+    )
+
+
 def load_rocks(quarter="2026-Q1"):
     """Load all rocks from data/rocks/<quarter>/*.md."""
     rocks = []
     pattern = os.path.join(DATA_DIR, "rocks", quarter, "*.md")
     for path in sorted(glob.glob(pattern)):
-        with open(path, encoding="utf-8") as f:
-            text = f.read()
+        with open(path, encoding="utf-8", newline="") as f:
+            source = f.read()
+        text = source.replace("\r\n", "\n")
         fm, body = parse_frontmatter(text)
-        outcome_m = re.search(r"^>\s*(.+)", body, re.MULTILINE)
-        rocks.append({
-            "id":         fm.get("id", os.path.basename(path)),
-            "title":      fm.get("title", ""),
-            "owner":      fm.get("owner", ""),
-            "quarter":    fm.get("quarter", quarter),
-            "status":     fm.get("status", "on_track"),
-            "created":    str(fm.get("created", "")),
-            "due":        str(fm.get("due", "")),
-            "outcome":    outcome_m.group(1).strip() if outcome_m else "",
-            "milestones": parse_milestones(body),
+        # Keep unrelated sections (especially Notes) out of the dashboard data.
+        sections = re.split(r"^##[ \t](.+)$", body, flags=re.MULTILINE)
+        content = {
+            heading.strip(" \t"): section for heading, section in zip(sections[1::2], sections[2::2])
+        }
+        outcome = content.get("Measurable Outcome", "").strip().removeprefix(">").strip()
+        checklist = content.get("Milestones", "") if content else body
+
+        fields = {"id", "title", "owner", "quarter", "status", "created", "due"}
+        scalars = {k: v for k, v in fm.items() if k in fields and isinstance(v, str)}
+        rock = {
+            "id":         scalars.get("id", os.path.basename(path)),
+            "title":      scalars.get("title", os.path.basename(path)),
+            "owner":      scalars.get("owner", ""),
+            "quarter":    scalars.get("quarter", quarter),
+            "status":     scalars.get("status", "unknown"),
+            "created":    scalars.get("created", ""),
+            "due":        scalars.get("due", ""),
+            "outcome":    outcome,
+            "milestones": rock_milestones(fm, checklist),
             "file":       os.path.relpath(path, ROOT).replace(os.sep, "/"),
-        })
+        }
+        rock["read_only"] = source != dashboard_rock_markdown(rock)
+        rocks.append(rock)
     return rocks
 
 
@@ -249,7 +289,8 @@ def load_vision():
 
     # Core Focus
     cf_text = sections.get("Core Focus", "")
-    blockquotes = re.findall(r"^>\s*(.+)", cf_text, re.MULTILINE)
+    blockquote = re.compile(r"^>\s*(.+)", re.MULTILINE)
+    blockquotes = blockquote.findall(cf_text)
     result["core_focus"] = {
         "purpose": blockquotes[0] if blockquotes else "",
         "niche":   blockquotes[1] if len(blockquotes) > 1 else "",
@@ -257,7 +298,7 @@ def load_vision():
 
     # 10-Year Target
     tyt_text = sections.get("10-Year Target", "")
-    tyt_m = re.search(r"^>\s*(.+)", tyt_text, re.MULTILINE)
+    tyt_m = blockquote.search(tyt_text)
     result["ten_year_target"] = tyt_m.group(1).strip() if tyt_m else ""
 
     # 3-Year Picture
@@ -293,7 +334,7 @@ def load_vision():
 
     # Marketing Strategy
     ms_text = sections.get("Marketing Strategy", "")
-    all_bq = re.findall(r"^>\s*(.+)", ms_text, re.MULTILINE)
+    all_bq = blockquote.findall(ms_text)
     target_market = all_bq[0] if all_bq else ""
     guarantee     = all_bq[-1] if len(all_bq) > 1 else ""
 
@@ -559,7 +600,7 @@ function b64decode(b64) {
 /* ── Helpers ── */
 function ownerChip(owner) {
   const cls = OWNER_CLS[owner] || 'bg-gray-100 text-gray-700';
-  return `<span class="inline-flex items-center px-2 py-0.5 rounded-full text-xs font-medium ${cls}">${owner}</span>`;
+  return `<span class="inline-flex items-center px-2 py-0.5 rounded-full text-xs font-medium ${cls}">${esc(owner)}</span>`;
 }
 
 function showTab(name) {
@@ -583,6 +624,7 @@ let CLOSE_QUARTER_MODE = false;  // false = normal | true = step-by-step scoring
 let CLOSE_QUARTER_STEP = 0;     // index into rocks being scored
 let CLOSE_QUARTER_SCORES = {};  // {rockIdx: 'complete'|'dropped'}
 let CLOSE_QUARTER_CARRY = {};   // {rockIdx: true|false} - carry forward dropped rocks
+let PENDING_CLOSE = null;       // In-tab recovery, bound to source Rocks rather than changing indices
 
 let TEAM_MEMBERS = __TEAM_MEMBERS_JSON__;
 
@@ -739,17 +781,9 @@ async function toggleMilestone(ri, mi) {
   const newDone = !milestone.done;
 
   try {
-    const res = await fetch(`https://api.github.com/repos/${repo}/contents/${rock.file}`,
-      { headers: { Authorization: `token ${token}`, Accept: 'application/vnd.github.v3+json' } });
-    if (!res.ok) throw new Error('Could not read rock file');
-    const data    = await res.json();
-    const sha     = data.sha;
-    const current = b64decode(data.content);
-
-    const oldMark = milestone.done ? '[x]' : '[ ]';
-    const newMark = milestone.done ? '[ ]' : '[x]';
-    const updated = current.replace(`- ${oldMark} ${milestone.text}`, `- ${newMark} ${milestone.text}`);
-    if (updated === current) throw new Error('Milestone not found in file');
+    const sha = await readEditableRock(rock);
+    const milestones = rock.milestones.map((m, i) => i === mi ? {...m, done: newDone} : m);
+    const updated = buildRockMarkdown({...rock, milestones});
 
     const put = await fetch(`https://api.github.com/repos/${repo}/contents/${rock.file}`, {
       method: 'PUT',
@@ -776,6 +810,25 @@ async function toggleMilestone(ri, mi) {
   }
 }
 
+function isTracking(rock) {
+  return rock.status === 'on_track' || rock.status === 'off_track';
+}
+
+function rockStatusLabel(status) {
+  switch (status) {
+    case 'on_track': return '\uD83D\uDFE2 On Track';
+    case 'off_track': return '\uD83D\uDD34 Off Track';
+    case 'complete': return 'Complete';
+    case 'dropped': return 'Dropped';
+    case 'draft': return 'Draft';
+    default: return 'Unknown status';
+  }
+}
+
+function canEditRock(rock) {
+  return !rock.read_only && (isTracking(rock) || ['complete', 'dropped', 'draft'].includes(rock.status));
+}
+
 function buildRockViewCard(rock, ri) {
   const statusBadges = {
     'on_track':  '<span class="shrink-0 inline-flex items-center px-2 py-0.5 rounded-full text-xs font-medium bg-green-100 text-green-700">On Track</span>',
@@ -784,7 +837,9 @@ function buildRockViewCard(rock, ri) {
     'dropped':   '<span class="shrink-0 inline-flex items-center px-2 py-0.5 rounded-full text-xs font-medium bg-gray-100 text-gray-500">\u2717 Dropped</span>',
     'draft':     '<span class="shrink-0 inline-flex items-center px-2 py-0.5 rounded-full text-xs font-medium bg-amber-100 text-amber-700">Draft</span>',
   };
-  const badge = statusBadges[rock.status] || statusBadges['on_track'];
+  const badge = Object.hasOwn(statusBadges, rock.status) ? statusBadges[rock.status]
+    : '<span class="text-xs text-gray-600">Unknown status</span>';
+  const editable = canEditRock(rock);
   const isClosed = rock.status === 'complete' || rock.status === 'dropped';
   const isDraft = rock.status === 'draft';
   const total = rock.milestones.length;
@@ -796,26 +851,26 @@ function buildRockViewCard(rock, ri) {
     milestoneList += `
       <li class="flex items-start gap-2">
         <input type="checkbox" id="m_${ri}_${mi}" ${m.done ? 'checked' : ''}
-          onchange="toggleMilestone(${ri}, ${mi})"
-          class="mt-0.5 w-3.5 h-3.5 shrink-0 rounded border-gray-300 text-blue-600 cursor-pointer focus:ring-blue-500 focus:ring-1">
+          ${editable ? `onchange="toggleMilestone(${ri}, ${mi})"` : 'disabled'}
+          class="mt-0.5 w-3.5 h-3.5 shrink-0 rounded border-gray-300 text-blue-600 enabled:cursor-pointer focus:ring-blue-500 focus:ring-1">
         <label id="ml_${ri}_${mi}" for="m_${ri}_${mi}"
-          class="${m.done ? 'text-xs text-gray-400 line-through' : 'text-xs text-gray-600 leading-snug'} cursor-pointer select-none">${esc(m.text)}</label>
+          class="${m.done ? 'text-xs text-gray-500 line-through' : 'text-xs text-gray-600 leading-snug'} ${editable ? 'cursor-pointer' : ''} select-none">${esc(m.text)}</label>
       </li>`;
   });
   milestoneList += `</ul>`;
 
-  return `<div class="bg-white rounded-lg ${isDraft ? 'border-2 border-dashed border-amber-300' : 'border border-gray-200'} shadow-sm p-4 ${isClosed ? 'opacity-50' : ''}">
+  return `<div class="bg-white rounded-lg ${isDraft ? 'border-2 border-dashed border-amber-300' : 'border border-gray-200'} shadow-sm p-4">
     <div class="flex items-start justify-between gap-2 mb-1">
       <h3 class="text-sm font-semibold ${isDraft ? 'text-amber-800' : 'text-gray-900'} leading-snug ${isClosed ? 'line-through' : ''}">${esc(rock.title)}</h3>
       <div class="flex items-center gap-1 shrink-0">
         ${badge}
-        <button onclick="ROCK_EDITING=${ri};renderRocks();"
+        ${editable ? `<button onclick="ROCK_EDITING=${ri};renderRocks();"
           class="ml-1 text-gray-400 hover:text-gray-600 text-xs px-1.5 py-0.5 rounded hover:bg-gray-100 transition-colors"
-          title="Edit rock">\u270E</button>
+          title="Edit rock">\u270E</button>` : ''}
       </div>
     </div>
     ${rock.outcome ? `<p class="text-xs text-gray-500 italic mb-2">${esc(rock.outcome)}</p>` : ''}
-    <p class="text-xs text-gray-400 mb-3">Due ${esc(rock.due)}</p>
+    <p class="text-xs text-gray-600 mb-3">Due ${esc(rock.due) || 'unknown'}</p>
     <div class="flex justify-between text-xs text-gray-400 mb-1">
       <span>Milestones</span><span id="pc_${ri}">${done}/${total}</span>
     </div>
@@ -823,6 +878,7 @@ function buildRockViewCard(rock, ri) {
       <div id="pb_${ri}" class="bg-blue-500 h-1.5 rounded-full transition-all" style="width:${pct}%"></div>
     </div>
     ${milestoneList}
+    ${editable ? '' : '<p class="mt-3 text-xs text-gray-600">Read only. Edit in Markdown.</p>'}
   </div>`;
 }
 
@@ -836,8 +892,9 @@ function buildRockEditCard(rock, ri) {
   const msText  = isNew ? '' : rock.milestones.map(m => m.text).join('\n');
 
   const pfx = isNew ? 'rock_new' : `rock_edit_${ri}`;
-  const ownerOpts = TEAM_MEMBERS.map(n =>
-    `<option value="${n}" ${n === owner ? 'selected' : ''}>${n}</option>`).join('');
+  const owners = owner && !TEAM_MEMBERS.includes(owner) ? [owner, ...TEAM_MEMBERS] : TEAM_MEMBERS;
+  const ownerOpts = owners.map(n =>
+    `<option value="${esc(n)}" ${n === owner ? 'selected' : ''}>${esc(n)}</option>`).join('');
 
   const saveFn   = isNew ? `createRock()` : `saveRock(${ri})`;
   const cancelFn = `ROCK_EDITING=null;renderRocks();`;
@@ -904,11 +961,27 @@ function buildRockEditCard(rock, ri) {
   </div>`;
 }
 
-function buildRockMarkdown(title, owner, quarter, status, due, created, id, outcome, milestones) {
-  let md = `---\nid: ${id}\ntitle: "${title}"\nowner: "${owner}"\nquarter: "${quarter}"\nstatus: ${status}\ncreated: "${created}"\ndue: "${due}"\n---\n\n`;
+function buildRockMarkdown(rock) {
+  if (!canEditRock(rock)) throw new Error('Read-only Rock. Edit the Markdown file directly.');
+  const {title, owner, quarter, status, due, created, id, outcome, milestones} = rock;
+  let md = `---\nid: ${id}\ntitle: ${JSON.stringify(title)}\nowner: ${JSON.stringify(owner)}\nquarter: "${quarter}"\nstatus: ${status}\ncreated: "${created}"\ndue: "${due}"\n---\n\n`;
   md += `# ${title}\n\n## Measurable Outcome\n\n> ${outcome || '[Define the measurable outcome for this Rock]'}\n\n## Milestones\n\n`;
   milestones.forEach(m => { md += `- ${m.done ? '[x]' : '[ ]'} ${m.text}\n`; });
   return md;
+}
+
+// Never regenerate a file from a lossy view. Compare the exact bytes before
+// edits, scoring or moves, then use that same revision for the conditional write.
+async function readEditableRock(rock) {
+  const expected = b64encode(buildRockMarkdown(rock));
+  const res = await fetch(`https://api.github.com/repos/${window.GITHUB_REPO}/contents/${rock.file}`,
+    { headers: { Authorization: `token ${window.GITHUB_TOKEN}`, Accept: 'application/vnd.github.v3+json' } });
+  if (!res.ok) throw new Error(`Could not read ${rock.file}`);
+  const { sha, content } = await res.json();
+  if (!sha || content?.replace(/\s/g, '') !== expected) {
+    throw new Error(`${rock.file} changed or has unsupported content. Refresh or edit the Markdown file directly.`);
+  }
+  return sha;
 }
 
 async function saveRock(ri) {
@@ -929,21 +1002,19 @@ async function saveRock(ri) {
 
   if (!title) { alert('Title is required.'); return; }
 
-  const newMilestones = msLines.map(text => {
-    const existing = rock.milestones.find(m => m.text === text);
-    return { done: existing ? existing.done : false, text };
+  const remaining = [...rock.milestones];
+  const milestones = msLines.map(text => {
+    const i = remaining.findIndex(m => m.text === text);
+    return i < 0 ? {done: false, text} : remaining.splice(i, 1)[0];
   });
+  const changes = {title, owner, status, due, outcome, milestones};
 
   btn.disabled = true; btn.textContent = 'Saving\u2026';
   statusEl.className = 'text-sm hidden';
 
   try {
-    const res = await fetch(`https://api.github.com/repos/${repo}/contents/${rock.file}`,
-      { headers: { Authorization: `token ${token}`, Accept: 'application/vnd.github.v3+json' } });
-    if (!res.ok) throw new Error('Could not read rock file');
-    const { sha } = await res.json();
-
-    const md  = buildRockMarkdown(title, owner, rock.quarter, status, due, rock.created, rock.id, outcome, newMilestones);
+    const sha = await readEditableRock(rock);
+    const md = buildRockMarkdown({...rock, ...changes});
     const put = await fetch(`https://api.github.com/repos/${repo}/contents/${rock.file}`, {
       method: 'PUT',
       headers: { Authorization: `token ${token}`, 'Content-Type': 'application/json',
@@ -952,12 +1023,7 @@ async function saveRock(ri) {
     });
     if (!put.ok) throw new Error((await put.json()).message);
 
-    rock.title      = title;
-    rock.owner      = owner;
-    rock.status     = status;
-    rock.due        = due;
-    rock.outcome    = outcome;
-    rock.milestones = newMilestones;
+    Object.assign(rock, changes);
 
     ROCK_EDITING = null;
     renderRocks();
@@ -995,6 +1061,7 @@ async function createRock() {
   const slug    = title.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '');
   const filePath = `data/rocks/${quarter}/${id}-${slug}.md`;
   const milestones = msLines.map(text => ({ done: false, text }));
+  const rock = { id, title, owner, quarter, status, created: today, due, outcome, milestones, file: filePath };
 
   btn.disabled = true; btn.textContent = 'Creating\u2026';
   statusEl.className = 'text-sm hidden';
@@ -1004,11 +1071,11 @@ async function createRock() {
       method: 'PUT',
       headers: { Authorization: `token ${token}`, 'Content-Type': 'application/json',
                  Accept: 'application/vnd.github.v3+json' },
-      body: JSON.stringify({ message: `add rock: ${title}`, content: b64encode(buildRockMarkdown(title, owner, quarter, status, due, today, id, outcome, milestones)) })
+      body: JSON.stringify({ message: `add rock: ${title}`, content: b64encode(buildRockMarkdown(rock)) })
     });
     if (!put.ok) throw new Error((await put.json()).message);
 
-    rocks.push({ id, title, owner, quarter, status, created: today, due, outcome, milestones, file: filePath });
+    rocks.push(rock);
     ROCK_EDITING = null;
     renderRocks();
   } catch(e) {
@@ -1027,10 +1094,7 @@ async function deleteRock(ri) {
   if (!confirm(`Delete \u201c${rock.title}\u201d? This cannot be undone.`)) return;
 
   try {
-    const res = await fetch(`https://api.github.com/repos/${repo}/contents/${rock.file}`,
-      { headers: { Authorization: `token ${token}`, Accept: 'application/vnd.github.v3+json' } });
-    if (!res.ok) throw new Error('Could not read rock file');
-    const { sha } = await res.json();
+    const sha = await readEditableRock(rock);
 
     const del = await fetch(`https://api.github.com/repos/${repo}/contents/${rock.file}`, {
       method: 'DELETE',
@@ -1052,6 +1116,13 @@ function getActiveRocks() {
   return window.DASHBOARD_DATA.rocks_by_quarter[ACTIVE_QUARTER] || [];
 }
 
+function rocksToScore() {
+  // A quarter can contain both previously scored Rocks and open ones.
+  // Don't offer a partial close when any remaining Rock requires a manual edit.
+  const remaining = getActiveRocks().filter(r => !['complete', 'dropped', 'draft'].includes(r.status));
+  return remaining.every(canEditRock) ? remaining : [];
+}
+
 function switchQuarter(q) {
   ACTIVE_QUARTER = q;
   ROCK_EDITING = null;
@@ -1067,6 +1138,7 @@ function nextQuarter(q) {
 }
 
 function startCloseQuarter() {
+  if (PENDING_CLOSE || !rocksToScore().length) return;
   CLOSE_QUARTER_MODE = true;
   CLOSE_QUARTER_STEP = 0;
   CLOSE_QUARTER_SCORES = {};
@@ -1091,7 +1163,7 @@ function toggleCarryForward(idx) {
 }
 
 function closeQuarterNext() {
-  const rocks = getActiveRocks();
+  const rocks = rocksToScore();
   if (CLOSE_QUARTER_STEP < rocks.length - 1) {
     CLOSE_QUARTER_STEP++;
     renderRocks();
@@ -1106,34 +1178,39 @@ function closeQuarterPrev() {
 }
 
 async function executeCloseQuarter() {
-  const rocks = getActiveRocks();
+  const jobs = PENDING_CLOSE || rocksToScore().map((rock, i) => ({
+    rock, status: CLOSE_QUARTER_SCORES[i],
+    carry: CLOSE_QUARTER_SCORES[i] === 'dropped' && CLOSE_QUARTER_CARRY[i],
+    copied: false
+  }));
+  if (!jobs.length) return;
   const token = window.GITHUB_TOKEN;
   const repo  = window.GITHUB_REPO;
   const nq    = nextQuarter(ACTIVE_QUARTER);
 
   // Validate all rocks are scored
-  const unscored = rocks.filter((_, i) => !CLOSE_QUARTER_SCORES[i]);
+  const toCarry = jobs.filter(job => job.carry);
+  const unscored = jobs.filter(job => !['complete', 'dropped'].includes(job.status));
   if (unscored.length > 0) {
     alert(`Please score all rocks before closing. ${unscored.length} rock(s) remaining.`);
     return;
   }
 
   const btn = document.getElementById('close_q_execute_btn');
+  if (btn.disabled) return;
   btn.disabled = true; btn.textContent = 'Closing quarter\u2026';
+  const panel = document.getElementById('panel-rocks');
+  panel.inert = true;
 
   try {
-    // 1. Update each rock's status in the current quarter
-    for (let i = 0; i < rocks.length; i++) {
-      const rock = rocks[i];
-      const newStatus = CLOSE_QUARTER_SCORES[i];
+    // Revalidate every outstanding source, including already scored Rocks
+    // whose carry-forward copy is still pending.
+    const pending = jobs.filter(j => j.rock.status !== j.status || (j.carry && !j.copied));
+    const revisions = await Promise.all(pending.map(j => readEditableRock(j.rock)));
+    for (const [i, {rock, status: newStatus}] of pending.entries()) {
       if (rock.status === newStatus) continue;
-
-      const res = await fetch(`https://api.github.com/repos/${repo}/contents/${rock.file}`,
-        { headers: { Authorization: `token ${token}`, Accept: 'application/vnd.github.v3+json' } });
-      if (!res.ok) throw new Error(`Could not read ${rock.file}`);
-      const { sha } = await res.json();
-
-      const md = buildRockMarkdown(rock.title, rock.owner, rock.quarter, newStatus, rock.due, rock.created, rock.id, rock.outcome, rock.milestones);
+      const sha = revisions[i];
+      const md = buildRockMarkdown({...rock, status: newStatus});
       const put = await fetch(`https://api.github.com/repos/${repo}/contents/${rock.file}`, {
         method: 'PUT',
         headers: { Authorization: `token ${token}`, 'Content-Type': 'application/json',
@@ -1145,7 +1222,6 @@ async function executeCloseQuarter() {
     }
 
     // 2. Carry forward selected rocks to next quarter
-    const toCarry = rocks.filter((_, i) => CLOSE_QUARTER_CARRY[i]);
     if (toCarry.length > 0) {
       // Ensure next quarter exists in our data
       if (!window.DASHBOARD_DATA.rocks_by_quarter[nq]) {
@@ -1157,7 +1233,9 @@ async function executeCloseQuarter() {
       }
       const nqRocks = window.DASHBOARD_DATA.rocks_by_quarter[nq];
 
-      for (const rock of toCarry) {
+      for (const job of toCarry) {
+        if (job.copied) continue;
+        const rock = job.rock;
         const maxNum = nqRocks.reduce((max, r) => {
           const m = r.id.match(/(\d+)$/);
           return m ? Math.max(max, +m[1]) : max;
@@ -1172,7 +1250,9 @@ async function executeCloseQuarter() {
                       : `${nq.split('-')[0]}-12-31`;
         const newMilestones = rock.milestones.map(m => ({ done: false, text: m.text }));
 
-        const md = buildRockMarkdown(rock.title, rock.owner, nq, 'on_track', lastDay, today, newId, rock.outcome, newMilestones);
+        const carried = {...rock, id: newId, quarter: nq, status: 'on_track', created: today,
+                         due: lastDay, milestones: newMilestones, file: filePath};
+        const md = buildRockMarkdown(carried);
         const put = await fetch(`https://api.github.com/repos/${repo}/contents/${filePath}`, {
           method: 'PUT',
           headers: { Authorization: `token ${token}`, 'Content-Type': 'application/json',
@@ -1181,17 +1261,15 @@ async function executeCloseQuarter() {
         });
         if (!put.ok) throw new Error((await put.json()).message);
 
-        nqRocks.push({
-          id: newId, title: rock.title, owner: rock.owner, quarter: nq,
-          status: 'on_track', created: today, due: lastDay,
-          outcome: rock.outcome, milestones: newMilestones, file: filePath
-        });
+        job.copied = true;
+        nqRocks.push(carried);
       }
     }
 
     // 3. Check if next quarter has draft rocks to review
-    const nqDrafts = (window.DASHBOARD_DATA.rocks_by_quarter[nq] || []).filter(r => r.status === 'draft');
+    const nqDrafts = (window.DASHBOARD_DATA.rocks_by_quarter[nq] || []).filter(r => r.status === 'draft' && canEditRock(r));
 
+    PENDING_CLOSE = null;
     CLOSE_QUARTER_CLOSED_Q = ACTIVE_QUARTER;
     CLOSE_QUARTER_CARRIED = toCarry.length;
 
@@ -1212,8 +1290,21 @@ async function executeCloseQuarter() {
     }
   } catch(e) {
     alert('Failed to close quarter: ' + e.message);
-    btn.disabled = false; btn.textContent = 'Close Quarter';
+    // Scored Rocks no longer appear in rocksToScore. Keep their carry decisions
+    // until each copy succeeds or the operator explicitly stops this close.
+    if (jobs.some(j => j.rock.status === j.status)) PENDING_CLOSE = jobs;
+    CLOSE_QUARTER_MODE = false;
+    renderRocks();
+  } finally {
+    panel.inert = false;
+    btn.disabled = false;
   }
+}
+
+function stopPartialClose() {
+  if (!confirm('Stop closing this quarter? Saved changes will remain. Finish the remaining items manually.')) return;
+  PENDING_CLOSE = null;
+  renderRocks();
 }
 
 let CLOSE_QUARTER_SHOW_PLAN = false;
@@ -1249,7 +1340,7 @@ function draftReviewPrev() {
 function getDraftRocks() {
   return (window.DASHBOARD_DATA.rocks_by_quarter[DRAFT_REVIEW_QUARTER] || [])
     .map((r, i) => ({rock: r, idx: i}))
-    .filter(({rock}) => rock.status === 'draft');
+    .filter(({rock}) => rock.status === 'draft' && canEditRock(rock));
 }
 
 function getFutureQuarterOptions() {
@@ -1275,17 +1366,15 @@ async function executeDraftReview() {
   btn.disabled = true; btn.textContent = 'Applying\u2026';
 
   try {
-    for (const {rock, idx} of drafts) {
-      const decision = DRAFT_REVIEW_DECISIONS[idx];
+    const decisions = {...DRAFT_REVIEW_DECISIONS};
+    const revisions = await Promise.all(drafts.map(({rock}) => readEditableRock(rock)));
+    for (const [i, {rock, idx}] of drafts.entries()) {
+      const decision = decisions[idx];
+      const sha = revisions[i];
 
       if (decision === 'keep') {
         // Promote to on_track in current quarter
-        const res = await fetch(`https://api.github.com/repos/${repo}/contents/${rock.file}`,
-          { headers: { Authorization: `token ${token}`, Accept: 'application/vnd.github.v3+json' } });
-        if (!res.ok) throw new Error(`Could not read ${rock.file}`);
-        const { sha } = await res.json();
-
-        const md = buildRockMarkdown(rock.title, rock.owner, rock.quarter, 'on_track', rock.due, rock.created, rock.id, rock.outcome, rock.milestones);
+        const md = buildRockMarkdown({...rock, status: 'on_track'});
         const put = await fetch(`https://api.github.com/repos/${repo}/contents/${rock.file}`, {
           method: 'PUT',
           headers: { Authorization: `token ${token}`, 'Content-Type': 'application/json',
@@ -1296,22 +1385,8 @@ async function executeDraftReview() {
         rock.status = 'on_track';
 
       } else {
-        // Move to a future quarter: delete from current, create in target
+        // Create the destination before removing the verified source revision.
         const targetQ = decision;
-
-        // Delete from current quarter
-        const res = await fetch(`https://api.github.com/repos/${repo}/contents/${rock.file}`,
-          { headers: { Authorization: `token ${token}`, Accept: 'application/vnd.github.v3+json' } });
-        if (!res.ok) throw new Error(`Could not read ${rock.file}`);
-        const { sha } = await res.json();
-
-        const del = await fetch(`https://api.github.com/repos/${repo}/contents/${rock.file}`, {
-          method: 'DELETE',
-          headers: { Authorization: `token ${token}`, 'Content-Type': 'application/json',
-                     Accept: 'application/vnd.github.v3+json' },
-          body: JSON.stringify({ message: `push draft: ${rock.title} \u2192 ${targetQ}`, sha })
-        });
-        if (!del.ok) throw new Error((await del.json()).message);
 
         // Ensure target quarter exists in data
         if (!window.DASHBOARD_DATA.rocks_by_quarter[targetQ]) {
@@ -1336,7 +1411,8 @@ async function executeDraftReview() {
                       : targetQ.endsWith('Q3') ? `${targetQ.split('-')[0]}-09-30`
                       : `${targetQ.split('-')[0]}-12-31`;
 
-        const md = buildRockMarkdown(rock.title, rock.owner, targetQ, 'draft', lastDay, rock.created, newId, rock.outcome, rock.milestones);
+        const moved = {...rock, id: newId, quarter: targetQ, due: lastDay, file: filePath};
+        const md = buildRockMarkdown(moved);
 
         // Create .gitkeep first if needed
         const keepPath = `data/rocks/${targetQ}/.gitkeep`;
@@ -1359,11 +1435,14 @@ async function executeDraftReview() {
         });
         if (!put.ok) throw new Error((await put.json()).message);
 
-        tqRocks.push({
-          id: newId, title: rock.title, owner: rock.owner, quarter: targetQ,
-          status: 'draft', created: rock.created, due: lastDay,
-          outcome: rock.outcome, milestones: rock.milestones, file: filePath
+        tqRocks.push(moved);
+        const del = await fetch(`https://api.github.com/repos/${repo}/contents/${rock.file}`, {
+          method: 'DELETE',
+          headers: { Authorization: `token ${token}`, 'Content-Type': 'application/json',
+                     Accept: 'application/vnd.github.v3+json' },
+          body: JSON.stringify({ message: `push draft: ${rock.title} \u2192 ${targetQ}`, sha })
         });
+        if (!del.ok) throw new Error(`Draft copied to ${targetQ}, but the source could not be removed. Check both files.`);
 
         // Remove from current quarter in-memory
         const curIdx = allRocks.indexOf(rock);
@@ -1377,7 +1456,8 @@ async function executeDraftReview() {
     renderRocks();
   } catch(e) {
     alert('Failed to process drafts: ' + e.message);
-    btn.disabled = false; btn.textContent = 'Apply Decisions';
+    DRAFT_REVIEW_MODE = false;
+    renderRocks();
   }
 }
 
@@ -1523,7 +1603,7 @@ function skipPlanQuarters() {
 }
 
 function buildCloseQuarterUI() {
-  const rocks = getActiveRocks();
+  const rocks = rocksToScore();
   const nq = nextQuarter(ACTIVE_QUARTER);
   const rock = rocks[CLOSE_QUARTER_STEP];
   const ri = CLOSE_QUARTER_STEP;
@@ -1613,6 +1693,23 @@ function renderRocks() {
   const rocks = getActiveRocks();
   d.rocks = rocks; // keep backward compat for L10 tab
 
+  if (PENDING_CLOSE) {
+    const remaining = PENDING_CLOSE.map(({rock, status, carry, copied}) => {
+      const actions = [];
+      if (rock.status !== status) actions.push(rockStatusLabel(status));
+      if (carry && !copied) actions.push(`Carry forward to ${nextQuarter(ACTIVE_QUARTER)}`);
+      return actions.length ? `<li>${esc(rock.title)} — ${actions.join(', ')}</li>` : '';
+    });
+    document.getElementById('panel-rocks').innerHTML = `
+      <h2 class="font-semibold">${ACTIVE_QUARTER} partially closed</h2>
+      <p class="text-sm">Resume in this tab. Reloading clears the pending changes below.</p>
+      <ul class="list-disc pl-5 my-3 text-sm">${remaining.join('')}</ul>
+      <button id="close_q_execute_btn" onclick="executeCloseQuarter()"
+        class="bg-orange-600 text-white rounded-lg px-4 py-1.5 text-sm">Resume close</button>
+      <button onclick="stopPartialClose()" class="px-4 py-1.5 text-sm">Stop here</button>`;
+    return;
+  }
+
   const quarters = d.quarters;
   const isCurrentQ = ACTIVE_QUARTER === d.current_quarter;
 
@@ -1629,7 +1726,7 @@ function renderRocks() {
       </select>
     </div>
     <div class="flex gap-2">
-      ${!CLOSE_QUARTER_MODE && rocks.length > 0 && rocks.some(r => r.status !== 'complete' && r.status !== 'dropped') ? `
+      ${!CLOSE_QUARTER_MODE && rocksToScore().length > 0 ? `
       <button onclick="startCloseQuarter()"
         class="bg-orange-600 text-white rounded-lg px-4 py-1.5 text-sm font-medium hover:bg-orange-700 transition-colors">
         Close Quarter
@@ -1695,7 +1792,7 @@ function renderRocks() {
     return;
   }
 
-  const byOwner = {};
+  const byOwner = Object.create(null);
   rocks.forEach((r, ri) => { (byOwner[r.owner] = byOwner[r.owner] || []).push({r, ri}); });
 
   for (const [owner, list] of Object.entries(byOwner)) {
@@ -2108,8 +2205,8 @@ async function saveMeeting() {
   md += `## 3. Rock Review (5 min)\n\n`;
   md += `| Rock | Owner | Status |\n|------|-------|--------|\n`;
   d.rocks.forEach((r, i) => {
-    const st = document.getElementById('rock_'+i+'_status')?.value || r.status;
-    md += `| ${r.title} | ${r.owner} | ${st === 'on_track' ? '\uD83D\uDFE2 On Track' : '\uD83D\uDD34 Off Track'} |\n`;
+    const st = isTracking(r) && document.getElementById('rock_'+i+'_status')?.value;
+    md += `| ${r.title} | ${r.owner} | ${rockStatusLabel(st || r.status)} |\n`;
   });
   md += `\n---\n\n`;
 
@@ -2276,14 +2373,14 @@ function renderL10() {
         <tbody class="divide-y divide-gray-100">`;
       rocks.forEach((r, i) => {
         body += `<tr>
-          <td class="py-2 pr-4 text-gray-800">${r.title}</td>
+          <td class="py-2 pr-4 text-gray-800">${esc(r.title)}</td>
           <td class="py-2 pr-4">${ownerChip(r.owner)}</td>
           <td class="py-2">
-            <select id="rock_${i}_status"
+            ${isTracking(r) ? `<select id="rock_${i}_status"
               class="w-full border border-gray-200 rounded px-2 py-1 text-sm focus:outline-none focus:ring-2 focus:ring-blue-500">
-              <option value="on_track" ${r.status === 'on_track' ? 'selected' : ''}>\uD83D\uDFE2 On Track</option>
-              <option value="off_track" ${r.status !== 'on_track' ? 'selected' : ''}>\uD83D\uDD34 Off Track</option>
-            </select>
+              <option value="on_track" ${r.status === 'on_track' ? 'selected' : ''}>${rockStatusLabel('on_track')}</option>
+              <option value="off_track" ${r.status === 'off_track' ? 'selected' : ''}>${rockStatusLabel('off_track')}</option>
+            </select>` : rockStatusLabel(r.status)}
           </td>
         </tr>`;
       });
@@ -3246,7 +3343,6 @@ def build():
     html = html.replace("__QUARTER__",  quarter)
     html = html.replace("__WEEK__",     str(week))
     html = html.replace("__UPDATED__",      updated)
-    html = html.replace("__DATA_JSON__",    json.dumps(data, ensure_ascii=False))
     # A GitHub WRITE token is inlined into the page as `window.GITHUB_TOKEN`, so
     # whether the page ends up encrypted is not a display preference — it decides
     # whether that credential is published in plaintext.
@@ -3282,6 +3378,8 @@ def build():
     html = html.replace("__GITHUB_REPO__",  "owner/repo")
     html = html.replace("__TEAM_MEMBERS_JSON__", json.dumps(team_names))
     html = html.replace("__OWNER_CLS_JSON__",    json.dumps(team_owner_cls))
+    # Insert data last so literal placeholders and script delimiters stay data.
+    html = html.replace("__DATA_JSON__", json.dumps(data, ensure_ascii=False).replace("<", r"\u003c"))
 
     if password:
         html = protect_with_password(html, password)

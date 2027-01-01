@@ -4,9 +4,12 @@ Run: python -m pytest tests/test_build.py -v
 """
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import shutil
+from datetime import datetime
+from pathlib import Path
 
 import pytest
 
@@ -23,6 +26,17 @@ FIXTURES = os.path.join(os.path.dirname(__file__), "fixtures", "data")
 def patch_data_dir(monkeypatch):
     """Point build.DATA_DIR at our test fixtures."""
     monkeypatch.setattr(build, "DATA_DIR", FIXTURES)
+
+
+@pytest.fixture
+def fixture_quarter(monkeypatch):
+    """Keep the 2026 fixtures inside the rolling window, regardless of test date."""
+    class FixtureDate(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls(2026, 2, 1, tzinfo=tz)
+
+    monkeypatch.setattr(build, "datetime", FixtureDate)
 
 
 # ---------------------------------------------------------------------------
@@ -75,8 +89,169 @@ class TestParseRocks:
         assert rocks[0]["file"].startswith("tests/fixtures/data/rocks/")
 
 
+def dummy_rock(status, extra="", notes=""):
+    return f"""---
+id: rock-001
+title: "Example"
+owner: "Dummy"
+quarter: "2026-Q1"
+status: {status}
+created: "2026-01-02"
+due: "2026-03-31"
+{extra}---
+
+# Example
+
+## Measurable Outcome
+
+> Example outcome
+
+## Milestones
+
+- [ ] Informal step
+{notes}"""
+
+
+def dashboard_fixture(html):
+    """Check the emitted script against the template and separate its three JSON inputs."""
+    def inline_script(page):
+        return page.split("<script>", 1)[1].split("</script>", 1)[0]
+
+    # Only the checked-in template goes into the Node module, never rendered HTML.
+    script = inline_script(build.HTML_TEMPLATE)
+    script = script.replace("__GITHUB_TOKEN__", "").replace("__GITHUB_REPO__", "owner/repo")
+    remaining = script
+    emitted = inline_script(html)
+    inputs = {}
+    for slot in ("__DATA_JSON__", "__OWNER_CLS_JSON__", "__TEAM_MEMBERS_JSON__"):
+        prefix, remaining = remaining.split(slot, 1)
+        assert emitted.startswith(prefix)
+        inputs[slot], end = json.JSONDecoder().raw_decode(emitted, len(prefix))
+        emitted = emitted[end:]
+    assert emitted == remaining
+    return script, inputs
+
+
+def test_dashboard_rock_invariants(tmp_path, monkeypatch, fixture_quarter):
+    """Exercise the emitted dashboard offline, with only disposable input and output."""
+    data = tmp_path / "data"
+    folder = data / "rocks" / "2026-Q1"
+    folder.mkdir(parents=True)
+    monkeypatch.setattr(build, "ROOT", str(tmp_path))
+    monkeypatch.setattr(build, "DATA_DIR", str(data))
+    monkeypatch.setattr(build, "DOCS_DIR", str(tmp_path / "out"))
+    monkeypatch.delenv("DASHBOARD_PASSWORD", raising=False)
+    monkeypatch.delenv("GITHUB_WRITE_TOKEN", raising=False)
+    structured = """milestones:
+  - title: "Structured --- step"
+    due: '2026-02-06'
+    status: done
+attachments:
+  - path: "dummy-attachment.pdf"
+    label: "Example attachment"
+"""
+    sources = [
+        dummy_rock("complete", structured, "\n## Notes\n\n- [x] Dummy note\n"),
+        dummy_rock("off_track", structured.replace("done", "in_progress")),
+        dummy_rock("'off_track' # behind"),
+        dummy_rock('"dropped"'),
+        dummy_rock("unexpected"),
+        dummy_rock("on_track"),
+    ]
+    for index, source in enumerate(sources):
+        (folder / f"rock-{index:03}-example.md").write_text(source, encoding="utf-8")
+    build.build()
+    page = tmp_path / "out" / "index.html"
+    html = page.read_text(encoding="utf-8")
+    assert "Dummy note" not in html
+    assert "dummy-attachment.pdf" not in html
+
+    script, inputs = dashboard_fixture(html)
+    # Expose the same entry points that the page's inline handlers can call.
+    exports = """
+export {
+    renderRocks, renderL10, buildRockMarkdown, readEditableRock, rocksToScore,
+    startCloseQuarter, scoreRock, executeCloseQuarter, skipPlanQuarters,
+    switchQuarter, draftReviewDecide, executeDraftReview
+};
+"""
+    (tmp_path / "dashboard.mjs").write_text(script + exports, encoding="utf-8")
+    runner = tmp_path / "rock_dashboard.mjs"
+    shutil.copyfile(Path(__file__).with_name("rock_dashboard.js"), runner)
+    subprocess.run(
+        ["node", "--no-experimental-fetch", "--disallow-code-generation-from-strings", runner],
+        input=json.dumps({"original": sources[-1], **inputs}),
+        text=True, check=True, timeout=10,
+    )
+
+
+@pytest.fixture
+def rock_file(tmp_path, monkeypatch):
+    monkeypatch.setattr(build, "DATA_DIR", str(tmp_path))
+    folder = tmp_path / "rocks" / "2026-Q1"
+    folder.mkdir(parents=True)
+    return folder / "rock-001-example.md"
+
+
+def test_padded_rock_headings_keep_notes_separate(rock_file):
+    source = dummy_rock("complete", notes="\n## Notes\n\n- [x] Not a milestone\n")
+    for heading in ("Measurable Outcome", "Milestones", "Notes"):
+        source = source.replace(f"## {heading}", f"##\t  {heading}  \t")
+    rock_file.write_text(source, encoding="utf-8")
+    rock, = build.load_rocks("2026-Q1")
+    assert rock["outcome"] == "Example outcome"
+    assert rock["milestones"] == [{"text": "Informal step", "done": False}]
+    assert rock["read_only"]
+
+
+@pytest.mark.parametrize("status", ["complete", "dropped", "on_track", "off_track", "draft"])
+def test_parent_fields_are_independent_of_children(rock_file, status):
+    source = dummy_rock(f"'{status}'", """milestones:
+  - status: todo
+    title: 'One: it''s pending'
+  - title: "Two"
+    due: "2026-02-06"
+    status: done
+custom:
+  owner: Other
+  status: off_track
+  due: 2026-02-02
+""")
+    rock_file.write_text(source, encoding="utf-8")
+    rock, = build.load_rocks("2026-Q1")
+    assert (rock["status"], rock["due"]) == (status, "2026-03-31")
+    assert (rock["title"], rock["owner"]) == ("Example", "Dummy")
+    assert rock["milestones"] == [
+        {"done": False, "text": "One: it's pending"},
+        {"done": True, "text": "Two"},
+    ]
+    assert rock["read_only"]
+
+
+@pytest.mark.parametrize("header", ["", "status: complete\nstatus: on_track", "status: ["])
+def test_missing_or_invalid_status_is_not_on_track(rock_file, header):
+    source = dummy_rock("on_track").replace("status: on_track", header)
+    rock_file.write_text(source, encoding="utf-8")
+    rock, = build.load_rocks("2026-Q1")
+    assert rock["status"] == "unknown"
+    assert rock["read_only"]
+
+
+@pytest.mark.parametrize(("extra", "notes", "count"), [
+    ("milestones: []\n", "", 0),
+    ("attachments:\n  - path: dummy.txt\n", "", 1),
+    ("", "\n## Notes\n\n- [x] Not a milestone\n", 1),
+    ("custom: keep\n", "", 1),
+])
+def test_extra_content_is_read_only(rock_file, extra, notes, count):
+    rock_file.write_text(dummy_rock("on_track", extra, notes), encoding="utf-8")
+    rock, = build.load_rocks("2026-Q1")
+    assert rock["read_only"]
+    assert len(rock["milestones"]) == count
+
+
 class TestLoadAllRocks:
-    def test_finds_quarters(self):
+    def test_finds_quarters(self, fixture_quarter):
         result = build.load_all_rocks()
         assert "2026-Q1" in result["quarters"]
         assert "2026-Q2" in result["quarters"]
@@ -91,7 +266,7 @@ class TestLoadAllRocks:
         result = build.load_all_rocks()
         assert len(result["quarters"]) <= 6
 
-    def test_rocks_by_quarter(self):
+    def test_rocks_by_quarter(self, fixture_quarter):
         result = build.load_all_rocks()
         assert len(result["rocks_by_quarter"]["2026-Q1"]) == 2
         assert len(result["rocks_by_quarter"]["2026-Q2"]) == 1
@@ -303,7 +478,7 @@ class TestQuarterHelpers:
 # ---------------------------------------------------------------------------
 
 class TestBuildIntegration:
-    def test_full_build(self, monkeypatch, tmp_path):
+    def test_full_build(self, monkeypatch, tmp_path, fixture_quarter):
         """Run the full build pipeline and verify the HTML output."""
         monkeypatch.setattr(build, "DOCS_DIR", str(tmp_path))
         monkeypatch.setattr(build, "DATA_DIR", FIXTURES)
@@ -341,7 +516,7 @@ class TestBuildIntegration:
         assert html.startswith("<!DOCTYPE html>")
         assert "</html>" in html
 
-    def test_build_with_password(self, monkeypatch, tmp_path):
+    def test_build_with_password(self, monkeypatch, tmp_path, fixture_quarter):
         """Build with password protection enabled."""
         monkeypatch.setattr(build, "DOCS_DIR", str(tmp_path))
         monkeypatch.setattr(build, "DATA_DIR", FIXTURES)
